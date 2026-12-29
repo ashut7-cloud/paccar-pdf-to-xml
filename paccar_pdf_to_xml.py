@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext
 from xml.sax.saxutils import escape
 import fitz  # PyMuPDF
+from rapidocr_onnxruntime import RapidOCR
 
 
 HEADER_FOOTER_PATTERNS = [
@@ -17,7 +18,7 @@ HEADER_FOOTER_PATTERNS = [
     r"^M\d{6}\s*\d{2}/\d{2}/\d{4}$",
     r"^This information applies exclusively to the entered chassis number.*$",
     r"^cannot derive any rights from the information provided.*$",
-    r"^[A-Z0-9]{17}$",  # 17-character VIN
+    r"^[A-Z0-9]{17}$",
 ]
 
 
@@ -32,25 +33,22 @@ def is_noise_line(line: str) -> bool:
 
 
 def xml_escape_keep_jpro(text: str) -> str:
-    """Escapes XML characters and converts JPRO® to JPRO&#xae;."""
     text = text.replace("JPRO®", "__JPRO_REG__")
     text = escape(text)
     return text.replace("__JPRO_REG__", "JPRO&#xae;")
 
 
 def normalize_terms(text: str) -> str:
-    """Applies Noregon terminology conventions."""
     text = re.sub(r"\bDAVIE\b", "JPRO® or OEM Service Tool", text)
     text = re.sub(r"\bDTCs\b", "Fault Codes", text)
     text = re.sub(r"\bDTC\b", "Fault Code", text)
     text = re.sub(r"\bDTCS\b", "Fault Codes", text)
-    text = re.sub(r"\bdear\b", "clear", text)  # common OCR typo
+    text = re.sub(r"\bdear\b", "clear", text)
     text = re.sub(r"\bdeared\b", "cleared", text)
     return text
 
 
 def replace_step_xrefs(text: str, step_map: dict, base_name: str) -> str:
-    """Replaces 'Step 2A' references with <xref href='..._Step08.xml'/>."""
     escaped = xml_escape_keep_jpro(text)
 
     def repl(match):
@@ -63,44 +61,61 @@ def replace_step_xrefs(text: str, step_map: dict, base_name: str) -> str:
     return re.sub(r"\bStep\s+(\d+[A-Z])\b", repl, escaped, flags=re.IGNORECASE)
 
 
-def parse_pdf_steps(pdf_path: str):
-    """Extracts intro notes, sub-steps, and figure pages from a PACCAR PDF."""
+def extract_page_lines(page, ocr_engine, log_fn, page_no):
+    """Extracts text directly; falls back to offline OCR if the page is image-only."""
+    text = page.get_text("text").strip()
+    if len(text) >= 40:
+        return [ln.strip() for ln in text.splitlines() if not is_noise_line(ln)]
+
+    log_fn(f"  Page {page_no}: No selectable text found — running OCR...")
+    pix = page.get_pixmap(dpi=200, alpha=False)
+    result, _ = ocr_engine(pix.tobytes("png"))
+    pix = None
+
+    if not result:
+        return []
+
+    lines = []
+    for item in result:
+        ln = item[1].strip()
+        if not is_noise_line(ln):
+            lines.append(ln)
+    return lines
+
+
+def parse_pdf_steps(pdf_path: str, ocr_engine, log_fn):
     doc = fitz.open(pdf_path)
     all_lines = []
     page_images = {}
 
     for page_idx in range(len(doc)):
         page = doc[page_idx]
-        text = page.get_text("text")
-        for raw_line in text.splitlines():
-            if not is_noise_line(raw_line):
-                all_lines.append((page_idx + 1, raw_line.strip()))
+        pg_lines = extract_page_lines(page, ocr_engine, log_fn, page_idx + 1)
+        for ln in pg_lines:
+            all_lines.append((page_idx + 1, ln))
 
-        # Track embedded images on pages 2+ (skipping tiny icons)
         imgs = []
         if page_idx >= 1:
             for img_info in page.get_images(full=True):
                 xref = img_info[0]
                 pix = fitz.Pixmap(doc, xref)
-                if pix.width >= 120 and pix.height >= 120:
+                if 120 <= pix.width <= 1200 and 120 <= pix.height <= 1200:
                     imgs.append(xref)
                 pix = None
         if imgs:
             page_images[page_idx + 1] = imgs
 
-    # Find start of Step-by-Step troubleshooting
+    # Flexible matcher for "Step 1A - Title", "Step 1A-Title", "Step 1A Title"
+    step_header_re = re.compile(r"^Step\s+(\d+[A-Z])\s*[-–—:]?\s*(.*)$", re.IGNORECASE)
+    section_header_re = re.compile(r"^Step\s+\d+\s*[-–—:]\s*(.+)$", re.IGNORECASE)
+
     start_idx = 0
     for i, (_, line) in enumerate(all_lines):
-        if "Step-by-Step troubleshooting" in line or re.match(r"^Step\s+\d+[A-Z]\s*[-–]", line):
+        if "step-by-step" in line.lower() or step_header_re.match(line):
             start_idx = i
             break
 
     lines = all_lines[start_idx:]
-
-    # Split into intro + individual sub-steps (Step 1A, Step 1B, ..., Step 2C)
-    step_header_re = re.compile(r"^Step\s+(\d+[A-Z])\s*[-–]\s*(.+)$", re.IGNORECASE)
-    section_header_re = re.compile(r"^Step\s+\d+\s*[-–]\s*(.+)$", re.IGNORECASE)
-
     intro_lines = []
     steps = []
     current_step = None
@@ -110,18 +125,18 @@ def parse_pdf_steps(pdf_path: str):
         if m:
             if current_step:
                 steps.append(current_step)
+            title_part = m.group(2).strip() or f"Step {m.group(1).upper()}"
             current_step = {
                 "code": m.group(1).upper(),
-                "title": m.group(2).strip(),
+                "title": title_part,
                 "page": page_no,
                 "lines": [],
             }
         elif section_header_re.match(line):
-            # Top-level grouping like "Step 1 - Check..." -> skip as separate task
             continue
         else:
             if current_step is None:
-                if line != "Step-by-Step troubleshooting":
+                if "step-by-step" not in line.lower():
                     intro_lines.append(line)
             else:
                 current_step["lines"].append((page_no, line))
@@ -133,23 +148,17 @@ def parse_pdf_steps(pdf_path: str):
 
 
 def parse_single_step_content(step_lines):
-    """Splits a step's lines into context notes, action commands, and YES/NO branches."""
-    notes = []
-    actions = []
-    yes_lines = []
-    no_lines = []
-
-    mode = "pre_action"  # pre_action -> action -> yes / no
+    notes, actions, yes_lines, no_lines = [], [], [], []
+    mode = "pre_action"
 
     for _, line in step_lines:
-        low = line.lower()
-        if line == "Action":
+        if line.lower() == "action":
             mode = "action"
             continue
-        elif line == "YES":
+        elif line.upper() == "YES":
             mode = "yes"
             continue
-        elif line == "NO":
+        elif line.upper() == "NO":
             mode = "no"
             continue
         elif line in ("i", "☐"):
@@ -201,19 +210,11 @@ def build_ditamap_xml(base_name: str, num_steps: int) -> str:
 '''
 
 
-def build_step_xml(
-    base_name: str,
-    step_idx: int,
-    step_data: dict,
-    intro_lines: list,
-    step_map: dict,
-    fig_filename: str = None,
-) -> str:
+def build_step_xml(base_name, step_idx, step_data, intro_lines, step_map, fig_filename=None):
     task_id = f"{base_name}_Step{step_idx:02d}"
     title = xml_escape_keep_jpro(step_data["title"])
     notes, actions, yes_lines, no_lines = parse_single_step_content(step_data["lines"])
 
-    # Build <context> block
     context_xml = ""
     context_parts = []
     if step_idx == 1 and intro_lines:
@@ -231,15 +232,13 @@ def build_step_xml(
             )
 
     if notes:
-        note_text = " ".join(notes)
         context_parts.append(
-            f'            <note type="notice" id="note_s{step_idx:02d}_notice_1">{xml_escape_keep_jpro(note_text)}</note>'
+            f'            <note type="notice" id="note_s{step_idx:02d}_notice_1">{xml_escape_keep_jpro(" ".join(notes))}</note>'
         )
 
     if context_parts:
         context_xml = "        <context>\n" + "\n".join(context_parts) + "\n        </context>\n"
 
-    # Build <steps> commands
     cmd_text = normalize_terms(f"Perform {step_data['title']}.")
     sub_bullets = []
     for a in actions:
@@ -263,7 +262,6 @@ def build_step_xml(
             f'                </itemgroup>\n'
         )
 
-    # Build YES / NO choice descriptions
     def format_branch(branch_lines):
         if not branch_lines:
             return "                            Continue with the next step."
@@ -321,12 +319,13 @@ def build_step_xml(
 class PaccarPdfToXmlApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("PACCAR PDF to DITA XML Coder 1.0")
+        self.root.title("PACCAR PDF to DITA XML Coder 1.1 (OCR Ready)")
         self.root.geometry("640x430")
         self.root.resizable(False, False)
 
         self.input_path = tk.StringVar()
         self.output_path = tk.StringVar()
+        self.ocr_engine = None
 
         tk.Label(root, text="Input (PACCAR PDF File or Folder):").place(x=20, y=15)
         tk.Entry(root, textvariable=self.input_path, width=56).place(x=20, y=38)
@@ -384,6 +383,10 @@ class PaccarPdfToXmlApp:
         threading.Thread(target=self.run_worker, args=(inp, out), daemon=True).start()
 
     def run_worker(self, inp, out):
+        if self.ocr_engine is None:
+            self.log("Initializing OCR engine...")
+            self.ocr_engine = RapidOCR()
+
         pdf_files = []
         if os.path.isfile(inp) and inp.lower().endswith(".pdf"):
             pdf_files.append(inp)
@@ -402,7 +405,9 @@ class PaccarPdfToXmlApp:
             self.log(f"Converting: {base_name}.pdf")
 
             try:
-                doc, intro_lines, steps, page_images = parse_pdf_steps(pdf_path)
+                doc, intro_lines, steps, page_images = parse_pdf_steps(
+                    pdf_path, self.ocr_engine, self.log
+                )
                 if not steps:
                     self.log(f"  No 'Step 1A / 1B...' sections found in {base_name}.pdf")
                     doc.close()
@@ -411,15 +416,12 @@ class PaccarPdfToXmlApp:
                 pdf_out_dir = os.path.join(out, base_name)
                 os.makedirs(pdf_out_dir, exist_ok=True)
 
-                # Map PACCAR step codes (1A, 1B, ..., 2A) -> Step01, Step02, ..., Step08
                 step_map = {s["code"]: idx for idx, s in enumerate(steps, start=1)}
 
-                # Write .ditamap
                 map_xml = build_ditamap_xml(base_name, len(steps))
                 with open(os.path.join(pdf_out_dir, f"{base_name}.ditamap"), "w", encoding="utf-8") as f:
                     f.write(map_xml)
 
-                # Write each StepXX.xml
                 used_img_pages = set()
                 for idx, step_data in enumerate(steps, start=1):
                     fig_filename = None
@@ -442,7 +444,7 @@ class PaccarPdfToXmlApp:
                         f.write(step_xml)
 
                 doc.close()
-                self.log(f"  Created map + {len(steps)} Step XML files in: {pdf_out_dir}")
+                self.log(f"  SUCCESS: Created map + {len(steps)} Step XML files in:\n  {pdf_out_dir}")
 
             except Exception as e:
                 self.log(f"  Error converting {base_name}.pdf: {e}")
