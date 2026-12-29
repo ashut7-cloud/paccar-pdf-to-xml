@@ -21,14 +21,14 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pymupdf pyinstaller
+          pip install pymupdf rapidocr-onnxruntime pyinstaller
 
       - name: Build EXE
         run: |
-          pyinstaller --onefile --windowed --name "PACCAR_PDF_to_XML_1.0" paccar_pdf_to_xml.py
+          pyinstaller --onefile --windowed --collect-all rapidocr_onnxruntime --name "PACCAR_PDF_to_XML_1.1" paccar_pdf_to_xml.py
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PACCAR_PDF_to_XML_1.0
-          path: dist/PACCAR_PDF_to_XML_1.0.exe
+          name: PACCAR_PDF_to_XML_1.1
+          path: dist/PACCAR_PDF_to_XML_1.1.exe
